@@ -22,11 +22,16 @@ final class BluetoothService: NSObject, ObservableObject, CBCentralManagerDelega
         }
     }
 
+    enum LinkState { case idle, connecting, connected }
+
     struct Device: Identifiable, Equatable {
         let id: UUID
         var name: String
         var kinds: Set<Kind>
-        var connected: Bool
+        var link: LinkState
+        var lastSeen: Date?          // nil = not seen during the current scan
+        var alreadyConnected: Bool   // connected to the iPhone (or another app) before Runex asked
+        var connected: Bool { link == .connected }
     }
 
     static let hrService = CBUUID(string: "180D")
@@ -39,6 +44,7 @@ final class BluetoothService: NSObject, ObservableObject, CBCentralManagerDelega
     @Published private(set) var state: CBManagerState = .unknown
     @Published private(set) var devices: [Device] = []
     @Published private(set) var scanning = false
+    @Published private(set) var message: String?
     @Published private(set) var hr: Int?
     @Published private(set) var cadence: Int?
     @Published private(set) var power: Int?
@@ -51,6 +57,7 @@ final class BluetoothService: NSObject, ObservableObject, CBCentralManagerDelega
     private var lastPower = Date.distantPast
     private var lastCrankChange = Date()
     private var crank: (revs: UInt16, time: UInt16)?
+    private var pruneTimer: Timer?
     private let savedKey = "runex.sensors"
 
     override init() {
@@ -64,37 +71,94 @@ final class BluetoothService: NSObject, ObservableObject, CBCentralManagerDelega
     func freshCadence() -> Int? { Date().timeIntervalSince(lastCadence) < 6 ? cadence : nil }
     func freshPower() -> Int? { Date().timeIntervalSince(lastPower) < 6 ? power : nil }
 
-    // MARK: Control
+    // MARK: Saved sensors
+
+    private func savedIDs() -> Set<String> {
+        Set(UserDefaults.standard.stringArray(forKey: savedKey) ?? [])
+    }
+
+    func isSaved(_ id: UUID) -> Bool { savedIDs().contains(id.uuidString) }
+
+    private func setSaved(_ id: UUID, _ on: Bool) {
+        var s = savedIDs()
+        if on { s.insert(id.uuidString) } else { s.remove(id.uuidString) }
+        UserDefaults.standard.set(Array(s), forKey: savedKey)
+    }
+
+    // MARK: Scanning
 
     func startScan() {
+        message = nil
         guard central.state == .poweredOn else { return }
         scanning = true
-        central.scanForPeripherals(withServices: [Self.hrService, Self.cscService, Self.powerService], options: nil)
+
+        // Forget who was "nearby" last time. Only devices seen in this scan count.
+        for i in devices.indices {
+            devices[i].alreadyConnected = false
+            if devices[i].link != .connected { devices[i].lastSeen = nil }
+        }
+
+        // Sensors that are already connected to the iPhone do not advertise, so a normal scan never
+        // finds them. Ask iOS for them directly.
+        let pairs: [(CBUUID, Kind)] = [(Self.hrService, .hr), (Self.cscService, .csc), (Self.powerService, .power)]
+        for (uuid, kind) in pairs {
+            for p in central.retrieveConnectedPeripherals(withServices: [uuid]) {
+                peripherals[p.identifier] = p
+                p.delegate = self
+                upsert(p, kinds: [kind], seen: true, already: true)
+            }
+        }
+
+        central.scanForPeripherals(withServices: [Self.hrService, Self.cscService, Self.powerService],
+                                   options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
+        pruneTimer?.invalidate()
+        pruneTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in self?.prune() }
     }
 
     func stopScan() {
         central.stopScan()
         scanning = false
+        pruneTimer?.invalidate()
+        pruneTimer = nil
     }
+
+    private func prune() {
+        let cutoff = Date().addingTimeInterval(-15)
+        for i in devices.indices where devices[i].link == .idle {
+            if let seen = devices[i].lastSeen, seen < cutoff { devices[i].lastSeen = nil }
+        }
+    }
+
+    // MARK: Connecting
 
     func connect(_ id: UUID) {
         guard let p = peripherals[id] else { return }
+        message = nil
         p.delegate = self
+        central.cancelPeripheralConnection(p)      // clears any stuck earlier attempt
+        setLink(id, .connecting)
+        setSaved(id, true)
         central.connect(p, options: nil)
-        var saved = savedIDs()
-        saved.insert(id.uuidString)
-        UserDefaults.standard.set(Array(saved), forKey: savedKey)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in self?.connectTimeout(id) }
     }
 
-    func disconnect(_ id: UUID) {
-        var saved = savedIDs()
-        saved.remove(id.uuidString)
-        UserDefaults.standard.set(Array(saved), forKey: savedKey)
+    private func connectTimeout(_ id: UUID) {
+        guard let d = devices.first(where: { $0.id == id }), d.link == .connecting, let p = peripherals[id] else { return }
+        central.cancelPeripheralConnection(p)
+        setLink(id, .idle)
+        message = "Could not connect to \(d.name). Make sure the strap is on and worn, and not connected to another app or phone. Close other fitness apps and try again."
+    }
+
+    /// Disconnects and stops reconnecting automatically.
+    func forget(_ id: UUID) {
+        setSaved(id, false)
         if let p = peripherals[id] { central.cancelPeripheralConnection(p) }
-    }
-
-    private func savedIDs() -> Set<String> {
-        Set(UserDefaults.standard.stringArray(forKey: savedKey) ?? [])
+        if let d = devices.first(where: { $0.id == id }), d.kinds.contains(.hr) {
+            hr = nil
+            hrDeviceName = nil
+            lastHR = Date.distantPast
+        }
+        devices.removeAll { $0.id == id }
     }
 
     private func reconnectSaved() {
@@ -103,19 +167,26 @@ final class BluetoothService: NSObject, ObservableObject, CBCentralManagerDelega
         for p in central.retrievePeripherals(withIdentifiers: ids) {
             peripherals[p.identifier] = p
             p.delegate = self
-            upsert(p, kinds: [], connected: false)
-            central.connect(p, options: nil)
+            upsert(p, kinds: [], seen: false, already: false)
+            setLink(p.identifier, .connecting)
+            central.connect(p, options: nil)      // completes whenever the strap turns on
         }
     }
 
-    private func upsert(_ p: CBPeripheral, kinds: Set<Kind>, connected: Bool? = nil) {
-        let name = p.name ?? "Sensor"
+    private func setLink(_ id: UUID, _ link: LinkState) {
+        if let i = devices.firstIndex(where: { $0.id == id }) { devices[i].link = link }
+    }
+
+    private func upsert(_ p: CBPeripheral, kinds: Set<Kind>, seen: Bool, already: Bool = false, name: String? = nil) {
+        let title = p.name ?? name ?? "Sensor"
         if let i = devices.firstIndex(where: { $0.id == p.identifier }) {
-            devices[i].name = name
+            devices[i].name = title
             devices[i].kinds.formUnion(kinds)
-            if let c = connected { devices[i].connected = c }
+            if seen { devices[i].lastSeen = Date() }
+            if already { devices[i].alreadyConnected = true }
         } else {
-            devices.append(Device(id: p.identifier, name: name, kinds: kinds, connected: connected ?? false))
+            devices.append(Device(id: p.identifier, name: title, kinds: kinds, link: .idle,
+                                  lastSeen: seen ? Date() : nil, alreadyConnected: already))
         }
     }
 
@@ -135,29 +206,30 @@ final class BluetoothService: NSObject, ObservableObject, CBCentralManagerDelega
             if uuids.contains(Self.cscService) { kinds.insert(.csc) }
             if uuids.contains(Self.powerService) { kinds.insert(.power) }
         }
-        if peripheral.name == nil, let local = advertisementData[CBAdvertisementDataLocalNameKey] as? String {
-            devices.removeAll { $0.id == peripheral.identifier }
-            devices.append(Device(id: peripheral.identifier, name: local, kinds: kinds, connected: false))
-        } else {
-            upsert(peripheral, kinds: kinds)
-        }
+        let local = advertisementData[CBAdvertisementDataLocalNameKey] as? String
+        upsert(peripheral, kinds: kinds, seen: true, name: local)
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         peripheral.delegate = self
-        upsert(peripheral, kinds: [], connected: true)
+        upsert(peripheral, kinds: [], seen: true)
+        setLink(peripheral.identifier, .connected)
+        message = nil
         peripheral.discoverServices([Self.hrService, Self.cscService, Self.powerService])
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
-        upsert(peripheral, kinds: [], connected: false)
-        if savedIDs().contains(peripheral.identifier.uuidString) {
+        if isSaved(peripheral.identifier) {
+            setLink(peripheral.identifier, .connecting)
             central.connect(peripheral, options: nil)   // reconnects as soon as the sensor is back
+        } else {
+            setLink(peripheral.identifier, .idle)
         }
     }
 
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
-        upsert(peripheral, kinds: [], connected: false)
+        setLink(peripheral.identifier, .idle)
+        message = "Connection failed. Make sure no other app is using the strap."
     }
 
     // MARK: CBPeripheralDelegate
@@ -175,7 +247,7 @@ final class BluetoothService: NSObject, ObservableObject, CBCentralManagerDelega
             if c.uuid == Self.cscChar { kinds.insert(.csc); peripheral.setNotifyValue(true, for: c) }
             if c.uuid == Self.powerChar { kinds.insert(.power); peripheral.setNotifyValue(true, for: c) }
         }
-        upsert(peripheral, kinds: kinds)
+        upsert(peripheral, kinds: kinds, seen: false)
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {

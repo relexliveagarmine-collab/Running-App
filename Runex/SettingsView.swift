@@ -144,59 +144,54 @@ struct SettingsView: View {
 struct DevicesView: View {
     @EnvironmentObject var bt: BluetoothService
 
+    private var nearby: [BluetoothService.Device] {
+        bt.devices.filter { $0.connected || $0.lastSeen != nil }
+    }
+
+    private var savedOnly: [BluetoothService.Device] {
+        bt.devices.filter { !($0.connected || $0.lastSeen != nil) && bt.isSaved($0.id) }
+    }
+
+    private var statusText: String? {
+        switch bt.state {
+        case .poweredOff: return "Bluetooth is off. Turn it on in Control Center."
+        case .unauthorized: return "Allow Bluetooth for Runex in the iPhone Settings app."
+        case .unsupported: return "This device does not support Bluetooth LE."
+        default: return bt.message
+        }
+    }
+
     var body: some View {
         List {
+            if let t = statusText {
+                Section { Text(t).foregroundStyle(Theme.elev) }
+            }
+
             Section {
-                if bt.state == .poweredOff {
-                    Text("Bluetooth is off. Turn it on in Control Center.")
-                } else if bt.state == .unauthorized {
-                    Text("Allow Bluetooth for Runex in the iPhone Settings app.")
-                }
-                HStack {
-                    Label("Heart rate", systemImage: "heart.fill").foregroundStyle(Theme.hr)
-                    Spacer()
-                    Text(bt.freshHR().map { "\($0) bpm" } ?? "no signal").foregroundStyle(Color.secondary)
-                }
-                HStack {
-                    Label("Cadence", systemImage: "arrow.triangle.2.circlepath").foregroundStyle(Theme.cad)
-                    Spacer()
-                    Text(bt.freshCadence().map { "\($0) rpm" } ?? "no signal").foregroundStyle(Color.secondary)
-                }
-                HStack {
-                    Label("Power", systemImage: "bolt.fill").foregroundStyle(Theme.pow)
-                    Spacer()
-                    Text(bt.freshPower().map { "\($0) W" } ?? "no signal").foregroundStyle(Color.secondary)
-                }
+                liveRow("Heart rate", "heart.fill", Theme.hr, bt.freshHR().map { "\($0) bpm" })
+                liveRow("Cadence", "arrow.triangle.2.circlepath", Theme.cad, bt.freshCadence().map { "\($0) rpm" })
+                liveRow("Power", "bolt.fill", Theme.pow, bt.freshPower().map { "\($0) W" })
             } header: {
                 Text("Live values")
             } footer: {
-                Text("Put on your chest strap (moisten the contacts) so it starts sending, then scan.")
+                Text("Wear the strap with moistened pads so it starts sending. A strap can only talk to one app at a time, so close other fitness apps first.")
             }
 
-            Section("Devices nearby") {
-                if bt.devices.isEmpty {
-                    Text(bt.scanning ? "Searching..." : "Tap Scan to look for sensors.")
+            Section("Nearby") {
+                if nearby.isEmpty {
+                    Text(bt.scanning ? "Searching..." : "Nothing found. Tap Scan.")
                         .foregroundStyle(Color.secondary)
                 }
-                ForEach(bt.devices) { d in
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(d.name)
-                            HStack(spacing: 6) {
-                                ForEach(Array(d.kinds), id: \.self) { k in
-                                    Image(systemName: k.symbol).font(.caption)
-                                }
-                                Text(d.connected ? "Connected" : "Not connected")
-                                    .font(.caption)
-                            }
-                            .foregroundStyle(d.connected ? Theme.pace : Color.secondary)
-                        }
-                        Spacer()
-                        Button(d.connected ? "Disconnect" : "Connect") {
-                            if d.connected { bt.disconnect(d.id) } else { bt.connect(d.id) }
-                        }
-                        .buttonStyle(.borderless)
-                    }
+                ForEach(nearby) { d in deviceRow(d) }
+            }
+
+            if !savedOnly.isEmpty {
+                Section {
+                    ForEach(savedOnly) { d in deviceRow(d) }
+                } header: {
+                    Text("Saved, not found")
+                } footer: {
+                    Text("Runex keeps trying to reconnect to these. Forget a sensor to stop that.")
                 }
             }
         }
@@ -212,6 +207,50 @@ struct DevicesView: View {
         }
         .onAppear { bt.startScan() }
         .onDisappear { bt.stopScan() }
+    }
+
+    private func liveRow(_ title: String, _ symbol: String, _ color: Color, _ value: String?) -> some View {
+        HStack {
+            Label(title, systemImage: symbol).foregroundStyle(color)
+            Spacer()
+            Text(value ?? "no signal").foregroundStyle(Color.secondary)
+        }
+    }
+
+    private func statusLine(_ d: BluetoothService.Device) -> String {
+        switch d.link {
+        case .connected: return "Connected"
+        case .connecting: return "Connecting..."
+        case .idle: return d.alreadyConnected ? "Connected to iPhone or another app" : "Not connected"
+        }
+    }
+
+    private func deviceRow(_ d: BluetoothService.Device) -> some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(d.name)
+                HStack(spacing: 6) {
+                    ForEach(Array(d.kinds), id: \.self) { k in
+                        Image(systemName: k.symbol).font(.caption)
+                    }
+                    Text(statusLine(d)).font(.caption)
+                }
+                .foregroundStyle(d.connected ? Theme.pace : Color.secondary)
+            }
+            Spacer()
+            if d.connected {
+                Button("Disconnect") { bt.forget(d.id) }
+                    .buttonStyle(.borderless)
+            } else {
+                if bt.isSaved(d.id) {
+                    Button("Forget") { bt.forget(d.id) }
+                        .buttonStyle(.borderless)
+                        .foregroundStyle(Theme.danger)
+                }
+                Button(d.link == .connecting ? "Retry" : "Connect") { bt.connect(d.id) }
+                    .buttonStyle(.borderless)
+            }
+        }
     }
 }
 
