@@ -29,4 +29,6 @@ Open the failed run, open the **Show compiler errors** step, copy the lines and 
 ## Features
 Record (GPS, auto-pause, splits, spoken updates, background tracking), chest strap over Bluetooth (also cadence and power sensors), heart rate zones, three-range heart rate sounds, route coloured by pace or heart rate, linked graphs with smoothing sliders (global default per graph type plus per-graph override), progress by week/month/year, goals and streaks, fitness trend (pace at a fixed heart rate), personal records, compare two workouts, gear mileage, custom sports, notes and effort, GPX import/export, backup/restore.
 
+Train tab (gym and calisthenics): log sets by tapping or typing (`pull-up 3x5 +10`), bodyweight and extra weight, timed holds, assisted moves, rest timer, last-time hints, routines, heart rate during the session, progress graphs per exercise (best weight at N reps, estimated 1RM, volume, hold times) and a skill tree with editable progressions.
+
 Left out on the free route: iCloud sync, Apple Health export, Lock Screen live activity.

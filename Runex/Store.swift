@@ -6,6 +6,7 @@ struct Backup: Codable {
     var samples: [String: [Sample]]
     var sports: [Sport]
     var gear: [Gear]
+    var train: TrainData?
 }
 
 final class Store: ObservableObject {
@@ -19,6 +20,10 @@ final class Store: ObservableObject {
 
     private let dir: URL
     private let io = DispatchQueue(label: "runex.io")
+
+    // Set by TrainStore so backups include gym data.
+    var trainProvider: (() -> TrainData?)?
+    var trainImporter: ((TrainData) -> Int)?
 
     var draftURL: URL { dir.appendingPathComponent("draft.json") }
 
@@ -131,7 +136,7 @@ final class Store: ObservableObject {
     func makeBackup() -> URL? {
         var all: [String: [Sample]] = [:]
         for s in summaries { all[s.id.uuidString] = samples(for: s.id) }
-        let backup = Backup(version: 1, summaries: summaries, samples: all, sports: sports, gear: gear)
+        let backup = Backup(version: 2, summaries: summaries, samples: all, sports: sports, gear: gear, train: trainProvider?())
         let enc = JSONEncoder()
         enc.dateEncodingStrategy = .iso8601
         guard let data = try? enc.encode(backup) else { return nil }
@@ -162,6 +167,7 @@ final class Store: ObservableObject {
         }
         for sp in b.sports where !sports.contains(where: { $0.id == sp.id }) { sports.append(sp) }
         for g in b.gear where !gear.contains(where: { $0.id == g.id }) { gear.append(g) }
+        if let t = b.train { added += trainImporter?(t) ?? 0 }
         return added
     }
 

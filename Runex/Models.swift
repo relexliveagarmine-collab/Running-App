@@ -131,6 +131,12 @@ struct AppSettings: Codable, Equatable {
     var cueHR = true
     var keepScreenOn = true
 
+    // Training (gym and calisthenics)
+    var useLb = false
+    var weightStep: Double = 2.5
+    var restSeconds: Double = 90
+    var restSound = "chime"
+
     // Progress
     var weeklyGoals: [String: Double] = [:]   // sport id -> metres per week
     var hrTrendCenter = 140

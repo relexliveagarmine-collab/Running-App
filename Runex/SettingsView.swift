@@ -70,6 +70,28 @@ struct SettingsView: View {
                     }
                 }
 
+                Section {
+                    Toggle("Use pounds", isOn: $settings.s.useLb)
+                    SettingSlider(title: "Weight step", value: $settings.s.weightStep, range: 0.5...10, step: 0.5,
+                                  unit: settings.s.useLb ? "lb" : "kg", offAtZero: false)
+                    SettingSlider(title: "Rest timer", value: $settings.s.restSeconds, range: 0...300, step: 5)
+                    HStack {
+                        Picker("Rest over sound", selection: $settings.s.restSound) {
+                            ForEach(AudioCoach.tones) { Text($0.label).tag($0.id) }
+                        }
+                        Button {
+                            AudioCoach.shared.playTone(settings.s.restSound, volume: 0.9)
+                        } label: {
+                            Image(systemName: "play.circle.fill").font(.title3)
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                } header: {
+                    Text("Training (gym and calisthenics)")
+                } footer: {
+                    Text("The rest timer starts after every working set. When the screen is locked, a notification tells you the rest is over. Allow notifications when asked.")
+                }
+
                 Section("Sensors and library") {
                     NavigationLink("Bluetooth sensors") { DevicesView() }
                     NavigationLink("Sports") { SportsView() }
